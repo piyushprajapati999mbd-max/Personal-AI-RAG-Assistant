@@ -44,8 +44,7 @@ class GeminiLLMService:
 
     def __init__(self) -> None:
         api_key = (settings.gemini_api_key or "").strip()
-        use_vertex = api_key.startswith("AQ.")
-        self.client = genai.Client(api_key=api_key, vertexai=use_vertex)
+        self.client = genai.Client(api_key=api_key)
         self.model_name = settings.gemini_model
 
     def rewrite_query_for_search(self, question: str) -> str:

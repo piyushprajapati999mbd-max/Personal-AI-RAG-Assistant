@@ -1,6 +1,9 @@
-"""Google Gemini LLM service using the official google-genai SDK."""
+"""LLM service with Gemini primary and free Groq fallback."""
 
+import os
 from typing import Dict, List
+from urllib import error, request
+import json
 
 from google import genai
 from google.genai import types
@@ -12,6 +15,7 @@ from utils.logger import get_logger
 logger = get_logger(__name__)
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile"
 NOT_FOUND_MESSAGE = "I could not find the answer to that question in the uploaded documents."
 
 SYSTEM_INSTRUCTION = f"""You are a precise Document Intelligence Assistant.
@@ -44,20 +48,81 @@ class GeminiLLMService:
     """Handles query rewriting, grounded RAG answers, and general AI answers."""
 
     def __init__(self) -> None:
-        api_key = (settings.gemini_api_key or "").strip()
-        if not api_key:
+        self.gemini_api_key = (settings.gemini_api_key or "").strip()
+        self.model_name = (settings.gemini_model or "").strip() or DEFAULT_GEMINI_MODEL
+        self.groq_api_key = (
+            os.getenv("GROQ_API_KEY") or getattr(settings, "groq_api_key", "") or ""
+        ).strip()
+
+        self.gemini_client = None
+        if self.gemini_api_key and not self.gemini_api_key.startswith("AQ."):
+            self.gemini_client = genai.Client(api_key=self.gemini_api_key)
+
+    def _call_groq(self, prompt: str, system_prompt: str, temperature: float) -> str:
+        if not self.groq_api_key:
             raise LLMServiceError(
-                "GEMINI_API_KEY is missing. Please add it to .env or Streamlit Secrets."
-            )
-        if api_key.startswith("AQ."):
-            raise LLMServiceError(
-                "Detected a Vertex AI 'AQ.' key. Please use a standard Gemini API key "
-                "('AIza...') from Google AI Studio or Google Cloud Generative Language API."
+                "Gemini key is not a standard Gemini key ('AQ.' Vertex keys require billing), "
+                "and GROQ_API_KEY is not set. Add a free GROQ_API_KEY in Secrets/.env to run free."
             )
 
-        self.client = genai.Client(api_key=api_key)
-        configured_model = (settings.gemini_model or "").strip()
-        self.model_name = configured_model or DEFAULT_GEMINI_MODEL
+        url = "https://api.groq.com/openai/v1/chat/completions"
+        payload = {
+            "model": DEFAULT_GROQ_MODEL,
+            "temperature": temperature,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ],
+        }
+        req = request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {self.groq_api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                content = (
+                    data.get("choices", [{}])[0]
+                    .get("message", {})
+                    .get("content", "")
+                    .strip()
+                )
+                if not content:
+                    raise LLMServiceError("Groq returned an empty response.")
+                return content
+        except error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="ignore")
+            raise LLMServiceError(f"Groq API error ({exc.code}): {body}") from exc
+        except LLMServiceError:
+            raise
+        except Exception as exc:
+            raise LLMServiceError(f"Groq API request failed: {exc}") from exc
+
+    def _complete(self, prompt: str, system_prompt: str, temperature: float) -> str:
+        if self.gemini_client is not None:
+            try:
+                response = self.gemini_client.models.generate_content(
+                    model=self.model_name,
+                    contents=prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        temperature=temperature,
+                    ),
+                )
+                text = (response.text or "").strip()
+                if text:
+                    return text
+            except Exception as exc:
+                logger.warning("Gemini request failed, trying Groq fallback: %s", exc)
+                if not self.groq_api_key:
+                    raise LLMServiceError(f"Gemini API request failed: {exc}") from exc
+
+        return self._call_groq(prompt=prompt, system_prompt=system_prompt, temperature=temperature)
 
     def rewrite_query_for_search(self, question: str) -> str:
         """Convert Hinglish/Hindi queries into clean English for accurate FAISS retrieval."""
@@ -68,13 +133,12 @@ class GeminiLLMService:
             f"Question: {question}"
         )
         try:
-            response = self.client.models.generate_content(
-                model=self.model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(temperature=0.0),
-            )
-            english_query = (response.text or "").strip()
-            return english_query if english_query else question
+            rewritten = self._complete(
+                prompt=prompt,
+                system_prompt="You convert search queries into concise English. Output only the query.",
+                temperature=0.0,
+            ).strip()
+            return rewritten if rewritten else question
         except Exception as exc:
             logger.warning("Query translation failed, using original query: %s", exc)
             return question
@@ -92,23 +156,11 @@ class GeminiLLMService:
             f"DOCUMENT CONTEXT:\n{context}\n\n"
             f"USER QUESTION:\n{question}\n\nANSWER:"
         )
-        try:
-            response = self.client.models.generate_content(
-                model=self.model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_INSTRUCTION,
-                    temperature=0.2,
-                ),
-            )
-            answer = (response.text or "").strip()
-            if not answer:
-                raise LLMServiceError("Gemini returned an empty response.")
-            return answer
-        except LLMServiceError:
-            raise
-        except Exception as exc:
-            raise LLMServiceError(f"Gemini API request failed: {exc}") from exc
+        return self._complete(
+            prompt=prompt,
+            system_prompt=SYSTEM_INSTRUCTION,
+            temperature=0.2,
+        )
 
     def generate_general_answer(
         self,
@@ -121,23 +173,11 @@ class GeminiLLMService:
             f"RECENT CONVERSATION:\n{history_block}\n\n"
             f"USER QUESTION:\n{question}\n\nANSWER:"
         )
-        try:
-            response = self.client.models.generate_content(
-                model=self.model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=GENERAL_SYSTEM_INSTRUCTION,
-                    temperature=0.4,
-                ),
-            )
-            answer = (response.text or "").strip()
-            if not answer:
-                raise LLMServiceError("Gemini returned an empty response.")
-            return answer
-        except LLMServiceError:
-            raise
-        except Exception as exc:
-            raise LLMServiceError(f"Gemini API request failed: {exc}") from exc
+        return self._complete(
+            prompt=prompt,
+            system_prompt=GENERAL_SYSTEM_INSTRUCTION,
+            temperature=0.4,
+        )
 
     @staticmethod
     def _format_chat_history(

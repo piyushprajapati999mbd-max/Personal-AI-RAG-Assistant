@@ -23,10 +23,10 @@ STRICT RULES:
 3. Be clear, well-structured, and concise. Use bullet points when listing multiple facts.
 4. Do not invent citations; the application displays source PDF names and page numbers separately.
 5. Language Rule: Always match the user's language and script.
-   - If the user asks in Hinglish, answer in clear, natural Hinglish.
-   - If the user asks in Hindi (Devanagari), answer in Hindi.
-   - If the user asks in English, answer in English.
-   - Keep technical terms, code, and exact names from the document as-is.
+- If the user asks in Hinglish, answer in clear, natural Hinglish.
+  - If the user asks in Hindi (Devanagari), answer in Hindi.
+  - If the user asks in English, answer in English.
+  - Keep technical terms, code, and exact names from the document as-is.
 """
 
 GENERAL_SYSTEM_INSTRUCTION = """You are a helpful, accurate, and concise AI Assistant.
@@ -43,7 +43,9 @@ class GeminiLLMService:
     """Handles query rewriting, grounded RAG answers, and general AI answers."""
 
     def __init__(self) -> None:
-        self.client = genai.Client(api_key=settings.gemini_api_key)
+        api_key = (settings.gemini_api_key or "").strip()
+        use_vertex = api_key.startswith("AQ.")
+        self.client = genai.Client(api_key=api_key, vertexai=use_vertex)
         self.model_name = settings.gemini_model
 
     def rewrite_query_for_search(self, question: str) -> str:

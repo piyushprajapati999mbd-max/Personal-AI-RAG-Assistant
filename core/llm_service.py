@@ -11,6 +11,7 @@ from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 NOT_FOUND_MESSAGE = "I could not find the answer to that question in the uploaded documents."
 
 SYSTEM_INSTRUCTION = f"""You are a precise Document Intelligence Assistant.
@@ -44,8 +45,19 @@ class GeminiLLMService:
 
     def __init__(self) -> None:
         api_key = (settings.gemini_api_key or "").strip()
+        if not api_key:
+            raise LLMServiceError(
+                "GEMINI_API_KEY is missing. Please add it to .env or Streamlit Secrets."
+            )
+        if api_key.startswith("AQ."):
+            raise LLMServiceError(
+                "Detected a Vertex AI 'AQ.' key. Please use a standard Gemini API key "
+                "('AIza...') from Google AI Studio or Google Cloud Generative Language API."
+            )
+
         self.client = genai.Client(api_key=api_key)
-        self.model_name = settings.gemini_model
+        configured_model = (settings.gemini_model or "").strip()
+        self.model_name = configured_model or DEFAULT_GEMINI_MODEL
 
     def rewrite_query_for_search(self, question: str) -> str:
         """Convert Hinglish/Hindi queries into clean English for accurate FAISS retrieval."""
